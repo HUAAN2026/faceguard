@@ -1,7 +1,7 @@
 """人脸值守 —— 录入本人的脸，摄像头定期比对，发现不是本人就发警报。
 
 运行方式：双击 启动人脸值守.bat（无窗口后台）或 python 监控是否本人在操作电脑.py（带控制台）。
-数据全部留在程序目录的 data 下，不外传人脸图。
+数据全部留在本机 data 目录，不外传人脸图。
 """
 import base64
 import csv
@@ -53,9 +53,7 @@ DEFAULT_CFG = {
     "no_face_alert_cycles": 12,
     "lock_on_intruder": True,
     "lock_threshold": 0.30,
-    "lock_threshold_anypose": 0.25,
-    "lock_streak_anypose": 3,
-    "lock_streak": 4,
+    "lock_streak": 6,
     "suppress_when_agent": True,
     "agent_quiet_sec": 45,
     "pose_gate": True,
@@ -154,7 +152,6 @@ class App:
         self.thread = None
         self.unknown = 0
         self.unknown_low = 0
-        self.unknown_anypose = 0
         self.no_face = 0
         self.cap = None
         self._cap_warmed = False
@@ -232,7 +229,7 @@ class App:
         ttk.Checkbutton(setg, text="本机右下角弹窗", variable=self.var_toast).grid(row=4, column=1, sticky="w")
         ttk.Button(setg, text="保存参数", command=self._save_params).grid(row=4, column=2, sticky="e")
         self.var_lock = tk.BooleanVar(value=self.cfg.get("lock_on_intruder", True))
-        ttk.Checkbutton(setg, text="认得出明显不是本人时，自动锁屏（角度正面时相似度 < 0.30 连续 4 次；角度差时 < 0.25 连续 3 次）",
+        ttk.Checkbutton(setg, text="认得出明显不是本人时，自动锁屏（仅角度正面且相似度 < 0.30 连续 6 次；低头/侧脸一律不锁）",
                         variable=self.var_lock).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         evg = ttk.LabelFrame(right, text="告警记录", padding=6)
@@ -442,7 +439,6 @@ class App:
         self.stop_evt.clear()
         self.unknown = 0
         self.unknown_low = 0
-        self.unknown_anypose = 0
         self.no_face = 0
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
@@ -510,68 +506,88 @@ class App:
                         sim = float(_force)
                     thr = self._thr()
                     pose = self.engine.frontality(face)
-                    pose_gate = bool(cfg.get("pose_gate", True)) and os.environ.get("FACEGUARD_POSE_GATE", "1") != "0"
-                    if w < cfg["min_face_px"]:
-                        # 脸太小（离得远/刚侧身）不算证据，两个计数都清掉，避免"远距离残影"攒够次数
-                        self.unknown = 0
-                        self.unknown_low = 0
-                        self.q.put(("frame", frame, face, f"脸太远（{int(w)}px），先不判"))
-                        self.q.put(("state", "值守中 · 脸太远"))
-                    elif sim >= thr:
-                        self.unknown = 0
-                        self.unknown_low = 0
-                        self.q.put(("frame", frame, face, f"本人 · 相似度 {sim:.2f} ≥ {thr:.2f}"))
-                        self.q.put(("state", "值守中 · 本人"))
-                    elif agent_busy:
-                        # 【第2条】豆包正在接管操作（有软件注入的键鼠），画面里的人像不作数，
-                        # 不锁屏也不推送；计数清空，接管结束后重新从 0 开始攒。
-                        self.unknown = 0
-                        self.unknown_low = 0
-                        self.q.put(("frame", frame, face,
-                                    f"豆包接管中 · 相似度 {sim:.2f} 暂不判（不锁屏、不推送）"))
-                        self.q.put(("state", "值守中 · 豆包接管中，静默"))
-                    elif pose_gate and not pose["ok"]:
-                        # 【第1条】低头/侧脸：脸是有的，但角度让相似度不可信，不报警、不锁屏。
-                        # 但"明显不是人"这种极端值仍保留一道闸：连续几次都低到 anypose 阈值以下，
-                        # 说明不是角度问题，而是真换了人 —— 这种情况照样锁屏。
-                        self.unknown = 0
-                        self.unknown_low = 0
-                        anypose_thr = float(cfg.get("lock_threshold_anypose", 0.25))
-                        if sim < anypose_thr and cfg.get("lock_on_intruder"):
-                            self.unknown_anypose += 1
-                        else:
-                            self.unknown_anypose = 0
-                        if self.unknown_anypose >= int(cfg.get("lock_streak_anypose", 3)):
-                            self._fire_alert(sim, frame, thr, kind="lock")
-                            self.unknown_anypose = 0
-                            self.q.put(("frame", frame, face,
-                                        f"{pose['why']} 且相似度 {sim:.2f} 极低 · 已按陌生人处理"))
-                            self.q.put(("state", "值守中 · 角度差但明显不是本人"))
-                        else:
-                            self.q.put(("frame", frame, face,
-                                        f"{pose['why']} · 相似度 {sim:.2f} 不作证据（不告警）"))
-                            self.q.put(("state", "值守中 · 低头/侧脸，暂不判定"))
-                    else:
-                        # 【第3条】有人在前 + 脸够大 + 角度可用 + 不像本人 —— 唯一会锁屏+推送的组合
-                        self.unknown += 1
-                        lock_thr = float(cfg.get("lock_threshold", 0.30))
-                        if sim < lock_thr:
-                            self.unknown_low += 1
-                        else:
-                            self.unknown_low = 0
-                        self.q.put(("frame", frame, face, f"不像本人 · 相似度 {sim:.2f} < {thr:.2f} · 连续 {self.unknown}"))
-                        self.q.put(("state", f"值守中 · 疑似他人（连续 {self.unknown} 次）"))
-                        if cfg.get("lock_on_intruder") and self.unknown_low >= int(cfg.get("lock_streak", 4)):
-                            self._fire_alert(sim, frame, thr, kind="lock")
-                            self.unknown = 0
-                            self.unknown_low = 0
-                        elif self.unknown >= cfg["unknown_streak_to_alert"]:
-                            self._fire_alert(sim, frame, thr)
-                            self.unknown = 0
+                    action, note, state = self._decide(cfg, sim, thr, pose, w, agent_busy)
+                    self.q.put(("frame", frame, face, note))
+                    self.q.put(("state", state))
+                    if action:
+                        self._fire_alert(sim, frame, thr, kind=action)
                 self.stop_evt.wait(cfg["interval_sec"])
             except Exception as e:
                 self.q.put(("state", f"出错：{type(e).__name__}: {e}"))
                 self.stop_evt.wait(5)
+
+    def _log_pose(self, sim, thr, pose):
+        """角度不佳且相似度低时留一条诊断记录，方便以后调角度阈值（限频 30 秒一条）。"""
+        now = time.time()
+        if now - getattr(self, "_pose_log_ts", 0.0) < 30:
+            return
+        self._pose_log_ts = now
+        try:
+            os.makedirs(os.path.join(BASE, "logs"), exist_ok=True)
+            fp = os.path.join(BASE, "logs", "pose.log")
+            new = not os.path.exists(fp)
+            with open(fp, "a", encoding="utf-8") as f:
+                if new:
+                    f.write("时间,相似度,阈值,高宽比,鼻嘴比,偏航\n")
+                f.write(f"{now_str()},{sim:.3f},{thr:.2f},{pose.get('h_over_w', 0) or 0:.2f},"
+                        f"{pose.get('nose_mouth', 0) or 0:.3f},{pose.get('yaw', 0) or 0:.3f}\n")
+        except Exception:
+            pass
+
+    def _decide(self, cfg, sim, thr, pose, w, agent_busy):
+        """单帧「该不该锁屏」的判定。返回 (动作, 画面说明, 状态文字)。
+
+        动作取值：None=不动作，"lock"=锁屏并推送，"face"=只推送提醒（不锁屏）。
+        判定顺序对应用户定的三条规则：
+          1) 脸太小 -> 不算证据；
+          2) 相似度达标 -> 本人；
+          3) 豆包正在接管 -> 静默；
+          4) 角度不佳（低头/侧脸）-> 一律不锁屏、不推送，只记诊断；
+          5) 只有「有人在 + 脸够大 + 角度正面 + 不像本人」才进入锁屏/推送计数。
+        """
+        pose_gate = bool(cfg.get("pose_gate", True)) and os.environ.get("FACEGUARD_POSE_GATE", "1") != "0"
+        if w < cfg["min_face_px"]:
+            self.unknown = 0
+            self.unknown_low = 0
+            return None, f"脸太远（{int(w)}px），先不判", "值守中 · 脸太远"
+        if sim >= thr:
+            self.unknown = 0
+            self.unknown_low = 0
+            return None, f"本人 · 相似度 {sim:.2f} ≥ {thr:.2f}", "值守中 · 本人"
+        if agent_busy:
+            self.unknown = 0
+            self.unknown_low = 0
+            return (None,
+                    f"豆包接管中 · 相似度 {sim:.2f} 暂不判（不锁屏、不推送）",
+                    "值守中 · 豆包接管中，静默")
+        if pose_gate and not pose["ok"]:
+            # 【2026-12-31 修复】这里原有一条「角度不佳但相似度极低（<0.25）连续 3 次就锁屏」
+            # 的兜底。实测本人低头时相似度会掉到 0.09~0.24（比陌生人 0.19~0.26 还低），
+            # 于是自己低头反被锁屏。按「看不到脸就不下结论」的原则，这条兜底已彻底删除：
+            # 角度不佳时只写诊断，绝不锁屏、绝不推送。真陌生人通常是正面，会走第 5) 条，不会漏判。
+            self.unknown = 0
+            self.unknown_low = 0
+            self._log_pose(sim, thr, pose)
+            return (None,
+                    f"{pose['why']} · 相似度 {sim:.2f} 不作证据（不告警、不锁屏）",
+                    "值守中 · 低头/侧脸，暂不判定")
+        # 唯一会锁屏+推送的组合：有人在 + 脸够大 + 角度正面 + 不像本人
+        self.unknown += 1
+        lock_thr = float(cfg.get("lock_threshold", 0.30))
+        if sim < lock_thr and cfg.get("lock_on_intruder"):
+            self.unknown_low += 1
+        else:
+            self.unknown_low = 0
+        note = f"不像本人 · 相似度 {sim:.2f} < {thr:.2f} · 连续 {self.unknown}"
+        state = f"值守中 · 疑似他人（连续 {self.unknown} 次）"
+        if self.unknown_low >= int(cfg.get("lock_streak", 6)):
+            self.unknown = 0
+            self.unknown_low = 0
+            return "lock", note + " · 已达锁屏条件", state
+        if self.unknown >= int(cfg["unknown_streak_to_alert"]):
+            self.unknown = 0
+            return "face", note, state
+        return None, note, state
 
     def _fire_alert(self, sim, frame, thr, kind="face"):
         now = time.time()
@@ -759,7 +775,7 @@ class App:
         messagebox.showinfo("已保存", "参数已保存，下次开始值守生效。")
 
     def _test_lock(self):
-        if not messagebox.askyesno("测试锁屏", "现在会立刻锁住屏幕。\n\n当前账户没有密码时，锁屏后按一下回车就能进来——那样锁屏等于没锁。\n\n确定要试吗？"):
+        if not messagebox.askyesno("测试锁屏", "现在会立刻锁住屏幕。\n\n验证锁屏能不能挡住人：按 Win+L 应该回到登录界面并要求验证身份。\n\n确定要试吗？"):
             return
         ok = self._lock_workstation()
         messagebox.showinfo("锁屏测试", "锁屏指令已执行成功。" if ok else "锁屏指令执行失败，可能被系统策略拦住。")
