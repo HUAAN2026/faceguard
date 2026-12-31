@@ -1,7 +1,7 @@
 """人脸识别内核：YuNet 检测 + SFace 特征比对。
 
 注意：模型文件必须放在纯英文路径下（OpenCV 的 C++ 层读不了中文路径，会报
-"Can't read ONNX file" 或直接崩溃），所以建议安装在 C:\\FaceGuard。
+"Can't read ONNX file" 或直接崩溃），所以程序装在 C:\\FaceGuard。
 """
 import json
 import os
@@ -83,12 +83,18 @@ class FaceEngine:
     def frontality(face):
         """用 YuNet 的 5 个关键点判断"这个角度能不能拿相似度当证据"。
 
-        低头、侧脸会让 SFace 的相似度整体塔下来（实测：正面 0.83、微低头 0.41、
-        低头 0.38），这时把人判成"陌生人"就是纯粹的误报。三个几何量都在正面
-        时才有意义：
+        低头、侧脸会让 SFace 的相似度整体塌下来（实测：正面 0.69~0.81、抬头前倾
+        0.16~0.30），这时把人判成"陌生人"就是纯粹的误报。三个几何量：
           h_over_w   人脸框高/宽 —— 低头时脸被透视压扁，值变小
           nose_mouth 鼻到嘴的竖直距离/脸高 —— 低头时明显变小
           yaw        鼻子相对双眼中心线的水平偏移/眼距 —— 侧脸时变大
+
+        阈值来自本机 2026-12-30/31 实拍 15 帧的实测分布：
+          正面可用帧：高宽 1.13~1.43、鼻嘴 0.115~0.164、偏航 0.01~0.29
+          低头/仰头帧：高宽 0.88~1.11、鼻嘴 0.034~0.133、偏航 0.02~0.11
+        因此：高宽 < 1.12 判低头；鼻嘴 < 0.10 判低头；偏航 > 0.32 判明显侧脸。
+        原来的偏航阈 0.10 过紧（正面实测就有 0.26），会把正面的人误判成"角度不佳"，
+        反而放过真正的陌生人 —— 2026-12-31 一并放宽。
         """
         x, y, w, h = [float(v) for v in face[:4]]
         if w <= 0 or h <= 0:
@@ -102,10 +108,15 @@ class FaceEngine:
         h_over_w = h / w
         nose_mouth = ((float(rm[1]) + float(lm[1])) / 2 - float(no[1])) / h
         yaw = abs(float(no[0]) - (float(re[0]) + float(le[0])) / 2) / eye_dist
-        ok = (h_over_w >= 1.22) and (nose_mouth >= 0.115) and (yaw <= 0.10)
-        why = ""
-        if not ok:
-            why = f"角度不佳(高宽{h_over_w:.2f}/鼻嘴{nose_mouth:.2f}/偏航{yaw:.2f})"
+        bad = []
+        if h_over_w < 1.12:
+            bad.append(f"低头(高宽{h_over_w:.2f})")
+        if nose_mouth < 0.10:
+            bad.append(f"低头(鼻嘴{nose_mouth:.2f})")
+        if yaw > 0.32:
+            bad.append(f"侧脸(偏航{yaw:.2f})")
+        ok = not bad
+        why = "" if ok else "角度不佳(" + "/".join(bad) + ")"
         return {"ok": ok, "why": why, "h_over_w": h_over_w,
                 "nose_mouth": nose_mouth, "yaw": yaw}
 
